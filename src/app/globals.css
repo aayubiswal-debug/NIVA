@@ -1,0 +1,74 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --niva-pink: #ECC5C6;
+  --niva-bg: #F5E9E7;
+  --niva-white: #FFFFFF;
+  --niva-rose: #D9A6AA;
+  --niva-beige: #E8D8CC;
+  --niva-charcoal: #343434;
+  --niva-grey: #858585;
+  --niva-sage: #A8B8A0;
+  --font-editorial: "Georgia", "Cambria", "Times New Roman", serif;
+  --font-sans: "Plus Jakarta Sans", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--niva-bg);
+    color: var(--niva-charcoal);
+    font-family: var(--font-sans), ui-sans-serif, system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1,
+  h2,
+  .font-editorial {
+    font-family: var(--font-editorial), Georgia, serif;
+  }
+}
+
+/* Native <dialog> modal scroll containment per modern-web-guidance */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: rgba(52, 52, 52, 0.28);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.niva-card {
+  background-color: #FFFFFF;
+  border: 1px solid #E8D8CC;
+  border-radius: 1.5rem;
+  box-shadow: 0 8px 30px -12px rgba(52, 52, 52, 0.08);
+}
+
+.niva-soft-card {
+  background-color: rgba(255, 255, 255, 0.78);
+  border: 1px solid #E8D8CC;
+  border-radius: 1.25rem;
+}
+
+.niva-input {
+  width: 100%;
+  border-radius: 0.9rem;
+  border: 1px solid #E8D8CC;
+  background-color: #FFFFFF;
+  padding: 0.65rem 0.9rem;
+  color: #343434;
+  font-size: 0.925rem;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.niva-input:focus {
+  outline: none;
+  border-color: #D9A6AA;
+  box-shadow: 0 0 0 3px rgba(236, 197, 198, 0.45);
+}
