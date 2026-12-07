@@ -1,7 +1,8 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import Database from "better-sqlite3";
+import initSqlJs, { type Database as SqlJsDatabase, type SqlValue } from "sql.js";
 import { DEFAULT_CATEGORIES } from "@/lib/constants";
 import { hashPassword, verifyPassword } from "@/lib/auth/session";
 import type {
@@ -19,24 +20,163 @@ import type {
 } from "@/lib/types";
 import type { AuthUser, NivaRepository } from "./types";
 
-let dbInstance: Database.Database | null = null;
+class SqliteStatementWrapper {
+  constructor(
+    private readonly adapter: SqliteAdapter,
+    private readonly sql: string
+  ) {}
 
-function getDbPath(): string {
-  return process.env.NIVA_DB_PATH || path.join(process.cwd(), "data", "niva.db");
+  private normalizeParams(params: unknown[]): SqlValue[] {
+    return params.map((p) => (p === undefined ? null : (p as SqlValue)));
+  }
+
+  get(...params: unknown[]): Record<string, unknown> | undefined {
+    const stmt = this.adapter.raw.prepare(this.sql);
+    try {
+      stmt.bind(this.normalizeParams(params));
+      if (!stmt.step()) return undefined;
+      return stmt.getAsObject() as Record<string, unknown>;
+    } finally {
+      stmt.free();
+    }
+  }
+
+  all(...params: unknown[]): Record<string, unknown>[] {
+    const stmt = this.adapter.raw.prepare(this.sql);
+    try {
+      stmt.bind(this.normalizeParams(params));
+      const rows: Record<string, unknown>[] = [];
+      while (stmt.step()) {
+        rows.push(stmt.getAsObject() as Record<string, unknown>);
+      }
+      return rows;
+    } finally {
+      stmt.free();
+    }
+  }
+
+  run(...params: unknown[]): { changes: number } {
+    const stmt = this.adapter.raw.prepare(this.sql);
+    try {
+      stmt.bind(this.normalizeParams(params));
+      stmt.step();
+    } finally {
+      stmt.free();
+    }
+    const changes = this.adapter.raw.getRowsModified();
+    if (!this.adapter.inTransaction) {
+      this.adapter.persist();
+    }
+    return { changes };
+  }
 }
 
-export function getSqliteDb(): Database.Database {
-  if (dbInstance) return dbInstance;
-  const dbPath = getDbPath();
-  if (dbPath !== ":memory:") {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+class SqliteAdapter {
+  inTransaction = false;
+
+  constructor(
+    public readonly raw: SqlJsDatabase,
+    private readonly dbPath: string
+  ) {}
+
+  exec(sql: string): void {
+    this.raw.exec(sql);
+    if (!this.inTransaction) {
+      this.persist();
+    }
   }
-  const db = new Database(dbPath);
-  db.pragma("journal_mode = WAL");
-  db.pragma("foreign_keys = ON");
-  initSchema(db);
-  dbInstance = db;
-  return db;
+
+  prepare(sql: string): SqliteStatementWrapper {
+    return new SqliteStatementWrapper(this, sql);
+  }
+
+  transaction<T>(fn: () => T): () => T {
+    return () => {
+      this.raw.exec("BEGIN");
+      this.inTransaction = true;
+      try {
+        const res = fn();
+        this.raw.exec("COMMIT");
+        this.inTransaction = false;
+        this.persist();
+        return res;
+      } catch (err) {
+        this.inTransaction = false;
+        try {
+          this.raw.exec("ROLLBACK");
+        } catch {
+          // Ignore rollback error
+        }
+        throw err;
+      }
+    };
+  }
+
+  persist(): void {
+    if (this.dbPath === ":memory:") return;
+    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    const data = this.raw.export();
+    fs.writeFileSync(this.dbPath, Buffer.from(data));
+  }
+
+  close(): void {
+    this.raw.close();
+  }
+}
+
+let dbPromise: Promise<SqliteAdapter> | null = null;
+let dbInstance: SqliteAdapter | null = null;
+
+function getDbPath(): string {
+  if (process.env.NIVA_DB_PATH) return process.env.NIVA_DB_PATH;
+  if (process.env.VERCEL) return path.join(os.tmpdir(), "niva.db");
+  return path.join(process.cwd(), "data", "niva.db");
+}
+
+function resolveWasmBinary(): Uint8Array | undefined {
+  const candidates = [
+    path.join(process.cwd(), "node_modules", "sql.js", "dist", "sql-wasm.wasm"),
+    path.join(process.cwd(), ".next", "server", "chunks", "sql-wasm.wasm"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return fs.readFileSync(candidate);
+    }
+  }
+  return undefined;
+}
+
+export async function getSqliteDb(): Promise<SqliteAdapter> {
+  if (dbInstance) return dbInstance;
+  if (!dbPromise) {
+    dbPromise = (async () => {
+      const dbPath = getDbPath();
+      const wasmBinary = resolveWasmBinary();
+      const SQL = await initSqlJs(
+        wasmBinary
+          ? { wasmBinary: wasmBinary.buffer.slice(wasmBinary.byteOffset, wasmBinary.byteOffset + wasmBinary.byteLength) as ArrayBuffer }
+          : {
+              locateFile: (file) =>
+                path.join(process.cwd(), "node_modules", "sql.js", "dist", file),
+            }
+      );
+
+      let rawDb: SqlJsDatabase;
+      if (dbPath !== ":memory:" && fs.existsSync(dbPath)) {
+        const fileBuf = fs.readFileSync(dbPath);
+        rawDb = new SQL.Database(new Uint8Array(fileBuf));
+      } else {
+        rawDb = new SQL.Database();
+      }
+
+      const adapter = new SqliteAdapter(rawDb, dbPath);
+      adapter.raw.exec("PRAGMA foreign_keys = ON;");
+      initSchema(adapter);
+      dbInstance = adapter;
+      return adapter;
+    })();
+  }
+  return dbPromise;
 }
 
 export function resetSqliteInstanceForTests(customPath?: string): void {
@@ -44,12 +184,13 @@ export function resetSqliteInstanceForTests(customPath?: string): void {
     dbInstance.close();
     dbInstance = null;
   }
+  dbPromise = null;
   if (customPath) {
     process.env.NIVA_DB_PATH = customPath;
   }
 }
 
-function initSchema(db: Database.Database): void {
+function initSchema(db: SqliteAdapter): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS local_users (
       id TEXT PRIMARY KEY,
@@ -348,7 +489,7 @@ function mapJournalEntry(row: Record<string, unknown>): JournalEntry {
 
 export class LocalSqliteRepository implements NivaRepository {
   async createUser(email: string, password: string, displayName?: string): Promise<AuthUser> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const normalizedEmail = email.trim().toLowerCase();
     const existing = db
       .prepare("SELECT id FROM local_users WHERE email = ?")
@@ -398,7 +539,7 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async verifyUserCredentials(email: string, password: string): Promise<AuthUser | null> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const normalizedEmail = email.trim().toLowerCase();
     const row = db
       .prepare("SELECT id, email, password_hash FROM local_users WHERE email = ?")
@@ -409,23 +550,21 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async listAllUsersWithAutoNotify(): Promise<UserProfile[]> {
-    const db = getSqliteDb();
-    const rows = db.prepare("SELECT * FROM profiles").all() as Record<string, unknown>[];
+    const db = await getSqliteDb();
+    const rows = db.prepare("SELECT * FROM profiles").all();
     return rows.map(mapProfile);
   }
 
   async getProfile(userId: string): Promise<UserProfile | null> {
-    const db = getSqliteDb();
-    const row = db
-      .prepare("SELECT * FROM profiles WHERE user_id = ?")
-      .get(userId) as Record<string, unknown> | undefined;
+    const db = await getSqliteDb();
+    const row = db.prepare("SELECT * FROM profiles WHERE user_id = ?").get(userId);
     return row ? mapProfile(row) : null;
   }
 
   async ensureProfile(userId: string, email: string, displayName?: string): Promise<UserProfile> {
     const existing = await this.getProfile(userId);
     if (existing) return existing;
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const now = nowIso();
     db.prepare(
       `INSERT OR IGNORE INTO profiles (
@@ -447,7 +586,7 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async updateProfile(userId: string, patch: Partial<UserProfile>): Promise<UserProfile> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const current = await this.getProfile(userId);
     if (!current) throw new Error("Profile not found");
 
@@ -490,10 +629,10 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async getNotificationPreferences(userId: string): Promise<NotificationPreferences> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     let row = db
       .prepare("SELECT * FROM notification_preferences WHERE user_id = ?")
-      .get(userId) as Record<string, unknown> | undefined;
+      .get(userId);
     if (!row) {
       const now = nowIso();
       db.prepare(
@@ -507,16 +646,16 @@ export class LocalSqliteRepository implements NivaRepository {
       ).run(userId, now);
       row = db
         .prepare("SELECT * FROM notification_preferences WHERE user_id = ?")
-        .get(userId) as Record<string, unknown>;
+        .get(userId);
     }
-    return mapNotificationPrefs(row);
+    return mapNotificationPrefs(row!);
   }
 
   async updateNotificationPreferences(
     userId: string,
     patch: Partial<NotificationPreferences>
   ): Promise<NotificationPreferences> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const current = await this.getNotificationPreferences(userId);
     const updated: NotificationPreferences = {
       ...current,
@@ -573,7 +712,7 @@ export class LocalSqliteRepository implements NivaRepository {
     userId: string,
     entry: Omit<ConsentLog, "id" | "userId" | "createdAt">
   ): Promise<ConsentLog> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const log: ConsentLog = {
       id: crypto.randomUUID(),
       userId,
@@ -589,10 +728,10 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async getConsentLogs(userId: string): Promise<ConsentLog[]> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const rows = db
       .prepare("SELECT * FROM consent_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 100")
-      .all(userId) as Record<string, unknown>[];
+      .all(userId);
     return rows.map((r) => ({
       id: String(r.id),
       userId: String(r.user_id),
@@ -604,10 +743,10 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async listHabits(userId: string): Promise<Habit[]> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const rows = db
       .prepare("SELECT * FROM habits WHERE user_id = ? ORDER BY sort_order ASC, scheduled_time ASC")
-      .all(userId) as Record<string, unknown>[];
+      .all(userId);
     return rows.map(mapHabit);
   }
 
@@ -615,10 +754,10 @@ export class LocalSqliteRepository implements NivaRepository {
     userId: string,
     input: Omit<Habit, "id" | "userId" | "sortOrder" | "isActive" | "createdAt" | "updatedAt">
   ): Promise<Habit> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const maxOrder = db
       .prepare("SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM habits WHERE user_id = ?")
-      .get(userId) as { max_order: number };
+      .get(userId) as { max_order: number } | undefined;
     const now = nowIso();
     const habit: Habit = {
       id: crypto.randomUUID(),
@@ -659,10 +798,10 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async updateHabit(userId: string, habitId: string, patch: Partial<Habit>): Promise<Habit | null> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const row = db
       .prepare("SELECT * FROM habits WHERE id = ? AND user_id = ?")
-      .get(habitId, userId) as Record<string, unknown> | undefined;
+      .get(habitId, userId);
     if (!row) return null;
     const current = mapHabit(row);
     const updated: Habit = { ...current, ...stripUndefined(patch), updatedAt: nowIso() };
@@ -695,7 +834,7 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async deleteHabit(userId: string, habitId: string): Promise<boolean> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const res = db
       .prepare("DELETE FROM habits WHERE id = ? AND user_id = ?")
       .run(habitId, userId);
@@ -703,7 +842,7 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async reorderHabits(userId: string, orderedIds: string[]): Promise<void> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const stmt = db.prepare("UPDATE habits SET sort_order = ?, updated_at = ? WHERE id = ? AND user_id = ?");
     const now = nowIso();
     const tx = db.transaction(() => {
@@ -713,7 +852,7 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async listHabitLogs(userId: string, startDate?: string, endDate?: string): Promise<HabitLog[]> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     let sql = "SELECT * FROM habit_logs WHERE user_id = ?";
     const params: unknown[] = [userId];
     if (startDate) {
@@ -725,7 +864,7 @@ export class LocalSqliteRepository implements NivaRepository {
       params.push(endDate);
     }
     sql += " ORDER BY log_date DESC";
-    const rows = db.prepare(sql).all(...params) as Record<string, unknown>[];
+    const rows = db.prepare(sql).all(...params);
     return rows.map(mapHabitLog);
   }
 
@@ -739,7 +878,7 @@ export class LocalSqliteRepository implements NivaRepository {
       notes?: string;
     }
   ): Promise<HabitLog> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const habit = db
       .prepare("SELECT id FROM habits WHERE id = ? AND user_id = ?")
       .get(input.habitId, userId);
@@ -749,7 +888,7 @@ export class LocalSqliteRepository implements NivaRepository {
     const completedAt = input.status === "completed" ? now : null;
     const existing = db
       .prepare("SELECT * FROM habit_logs WHERE habit_id = ? AND log_date = ? AND user_id = ?")
-      .get(input.habitId, input.logDate, userId) as Record<string, unknown> | undefined;
+      .get(input.habitId, input.logDate, userId);
 
     if (existing) {
       db.prepare(
@@ -766,8 +905,8 @@ export class LocalSqliteRepository implements NivaRepository {
       );
       const updated = db
         .prepare("SELECT * FROM habit_logs WHERE id = ?")
-        .get(existing.id) as Record<string, unknown>;
-      return mapHabitLog(updated);
+        .get(existing.id);
+      return mapHabitLog(updated!);
     }
 
     const log: HabitLog = {
@@ -803,7 +942,7 @@ export class LocalSqliteRepository implements NivaRepository {
     startDate?: string,
     endDate?: string
   ): Promise<ScheduleBlock[]> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     let sql = "SELECT * FROM schedule_blocks WHERE user_id = ?";
     const params: unknown[] = [userId];
     if (startDate && endDate) {
@@ -814,7 +953,7 @@ export class LocalSqliteRepository implements NivaRepository {
       params.push(startDate);
     }
     sql += " ORDER BY start_time ASC, sort_order ASC";
-    const rows = db.prepare(sql).all(...params) as Record<string, unknown>[];
+    const rows = db.prepare(sql).all(...params);
     return rows.map(mapScheduleBlock);
   }
 
@@ -822,10 +961,10 @@ export class LocalSqliteRepository implements NivaRepository {
     userId: string,
     input: Omit<ScheduleBlock, "id" | "userId" | "sortOrder" | "createdAt" | "updatedAt">
   ): Promise<ScheduleBlock> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const maxOrder = db
       .prepare("SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM schedule_blocks WHERE user_id = ?")
-      .get(userId) as { max_order: number };
+      .get(userId) as { max_order: number } | undefined;
     const now = nowIso();
     const block: ScheduleBlock = {
       id: crypto.randomUUID(),
@@ -866,10 +1005,10 @@ export class LocalSqliteRepository implements NivaRepository {
     blockId: string,
     patch: Partial<ScheduleBlock>
   ): Promise<ScheduleBlock | null> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const row = db
       .prepare("SELECT * FROM schedule_blocks WHERE id = ? AND user_id = ?")
-      .get(blockId, userId) as Record<string, unknown> | undefined;
+      .get(blockId, userId);
     if (!row) return null;
     const current = mapScheduleBlock(row);
     const updated: ScheduleBlock = { ...current, ...stripUndefined(patch), updatedAt: nowIso() };
@@ -899,7 +1038,7 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async deleteScheduleBlock(userId: string, blockId: string): Promise<boolean> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const res = db
       .prepare("DELETE FROM schedule_blocks WHERE id = ? AND user_id = ?")
       .run(blockId, userId);
@@ -907,7 +1046,7 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async reorderScheduleBlocks(userId: string, orderedIds: string[]): Promise<void> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const stmt = db.prepare(
       "UPDATE schedule_blocks SET sort_order = ?, updated_at = ? WHERE id = ? AND user_id = ?"
     );
@@ -919,10 +1058,10 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async listAiMessages(userId: string, limit = 50): Promise<AiMessage[]> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const rows = db
       .prepare("SELECT * FROM ai_messages WHERE user_id = ? ORDER BY created_at DESC LIMIT ?")
-      .all(userId, limit) as Record<string, unknown>[];
+      .all(userId, limit);
     return rows.reverse().map(mapAiMessage);
   }
 
@@ -930,7 +1069,7 @@ export class LocalSqliteRepository implements NivaRepository {
     userId: string,
     input: Omit<AiMessage, "id" | "userId" | "createdAt">
   ): Promise<AiMessage> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const msg: AiMessage = {
       id: crypto.randomUUID(),
       userId,
@@ -946,23 +1085,23 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async clearAiMessages(userId: string): Promise<void> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     db.prepare("DELETE FROM ai_messages WHERE user_id = ?").run(userId);
   }
 
   async listJournalEntries(userId: string): Promise<JournalEntry[]> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const rows = db
       .prepare("SELECT * FROM journal_entries WHERE user_id = ? ORDER BY entry_date DESC")
-      .all(userId) as Record<string, unknown>[];
+      .all(userId);
     return rows.map(mapJournalEntry);
   }
 
   async getJournalEntryByDate(userId: string, entryDate: string): Promise<JournalEntry | null> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const row = db
       .prepare("SELECT * FROM journal_entries WHERE user_id = ? AND entry_date = ?")
-      .get(userId, entryDate) as Record<string, unknown> | undefined;
+      .get(userId, entryDate);
     return row ? mapJournalEntry(row) : null;
   }
 
@@ -970,7 +1109,7 @@ export class LocalSqliteRepository implements NivaRepository {
     userId: string,
     input: Omit<JournalEntry, "id" | "userId" | "createdAt" | "updatedAt">
   ): Promise<JournalEntry> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const now = nowIso();
     const existing = await this.getJournalEntryByDate(userId, input.entryDate);
     if (existing) {
@@ -1026,10 +1165,10 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async listPushSubscriptions(userId: string): Promise<PushSubscriptionRecord[]> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const rows = db
       .prepare("SELECT * FROM push_subscriptions WHERE user_id = ?")
-      .all(userId) as Record<string, unknown>[];
+      .all(userId);
     return rows.map((r) => ({
       id: String(r.id),
       userId: String(r.user_id),
@@ -1045,10 +1184,10 @@ export class LocalSqliteRepository implements NivaRepository {
     userId: string,
     input: Omit<PushSubscriptionRecord, "id" | "userId" | "createdAt">
   ): Promise<PushSubscriptionRecord> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const existing = db
       .prepare("SELECT * FROM push_subscriptions WHERE user_id = ? AND endpoint = ?")
-      .get(userId, input.endpoint) as Record<string, unknown> | undefined;
+      .get(userId, input.endpoint);
     const now = nowIso();
     if (existing) {
       db.prepare("UPDATE push_subscriptions SET p256dh = ?, auth = ?, user_agent = ? WHERE id = ?").run(
@@ -1077,15 +1216,15 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async deletePushSubscription(userId: string, endpoint: string): Promise<void> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     db.prepare("DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?").run(userId, endpoint);
   }
 
   async listNotificationLogs(userId: string, limit = 50): Promise<NotificationLog[]> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const rows = db
       .prepare("SELECT * FROM notification_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?")
-      .all(userId, limit) as Record<string, unknown>[];
+      .all(userId, limit);
     return rows.map((r) => ({
       id: String(r.id),
       userId: String(r.user_id),
@@ -1103,7 +1242,7 @@ export class LocalSqliteRepository implements NivaRepository {
     userId: string,
     input: Omit<NotificationLog, "id" | "userId" | "createdAt">
   ): Promise<NotificationLog> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const log: NotificationLog = {
       id: crypto.randomUUID(),
       userId,
@@ -1129,12 +1268,12 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async countSentCallsSince(userId: string, isoTimestamp: string): Promise<number> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     const row = db
       .prepare(
         "SELECT COUNT(*) AS cnt FROM notification_logs WHERE user_id = ? AND channel = 'automated_calls' AND status = 'sent' AND created_at >= ?"
       )
-      .get(userId, isoTimestamp) as { cnt: number };
+      .get(userId, isoTimestamp) as { cnt: number } | undefined;
     return Number(row?.cnt ?? 0);
   }
 
@@ -1175,7 +1314,7 @@ export class LocalSqliteRepository implements NivaRepository {
   }
 
   async deleteAccount(userId: string): Promise<void> {
-    const db = getSqliteDb();
+    const db = await getSqliteDb();
     db.prepare("DELETE FROM local_users WHERE id = ?").run(userId);
   }
 }
