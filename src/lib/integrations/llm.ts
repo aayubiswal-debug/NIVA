@@ -268,9 +268,12 @@ export async function generateNivaAiResponse(
         };
       }
       const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+        }>;
       };
-      rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      const parts = data.candidates?.[0]?.content?.parts ?? [];
+      rawText = parts.find((p) => !p.thought && p.text)?.text || parts[0]?.text || "";
     } else {
       const res = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",

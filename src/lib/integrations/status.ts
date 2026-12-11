@@ -26,7 +26,7 @@ export function resolveLlmConfig() {
     provider === "anthropic"
       ? "claude-3-5-haiku-latest"
       : provider === "gemini"
-        ? "gemini-2.5-flash"
+        ? "gemini-3.5-flash"
         : "gpt-4o-mini";
 
   const model = process.env.LLM_MODEL || defaultModel;
