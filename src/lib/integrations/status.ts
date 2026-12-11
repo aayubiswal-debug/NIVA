@@ -1,3 +1,4 @@
+import { isPostgresConfigured } from "@/lib/db/postgres";
 import { isSupabaseConfigured } from "@/lib/db/supabase-repo";
 import type { IntegrationStatus } from "@/lib/types";
 
@@ -93,6 +94,7 @@ export function resolveTelephonyConfig() {
 
 export function getIntegrationStatus(): IntegrationStatus {
   const supabase = isSupabaseConfigured();
+  const postgres = isPostgresConfigured();
   const llm = resolveLlmConfig();
   const email = resolveEmailConfig();
   const webPush = resolveWebPushConfig();
@@ -101,11 +103,13 @@ export function getIntegrationStatus(): IntegrationStatus {
 
   return {
     database: {
-      mode: supabase ? "supabase" : "local-sqlite",
+      mode: supabase ? "supabase" : postgres ? "postgres" : "local-sqlite",
       connected: true,
       label: supabase
         ? "Supabase PostgreSQL + Auth (RLS enabled)"
-        : "Local SQLite + Signed Session Auth",
+        : postgres
+          ? "Cloud PostgreSQL SQL Server + Signed Session Auth"
+          : "Local SQLite + Signed Session Auth",
     },
     llm: {
       configured: llm.configured,

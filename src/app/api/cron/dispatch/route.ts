@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { LocalSqliteRepository } from "@/lib/db/sqlite";
+import { getPasswordAuthRepository } from "@/lib/db";
+import { isPostgresConfigured } from "@/lib/db/postgres";
 import { createSupabaseAdminClient, isSupabaseConfigured } from "@/lib/db/supabase-repo";
 import { formatLocalDate, formatLocalTimeHHMM, timeToMinutes } from "@/lib/date-utils";
 import { sendEmailNotification, sendWebPushNotification } from "@/lib/integrations/notifications";
@@ -25,7 +26,7 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  const repo = new LocalSqliteRepository();
+  const repo = getPasswordAuthRepository();
   const profiles = await repo.listAllUsersWithAutoNotify();
 
   for (const profile of profiles) {
@@ -63,5 +64,10 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  return NextResponse.json({ ok: true, mode: "local-sqlite", dispatched: results.length, results });
+  return NextResponse.json({
+    ok: true,
+    mode: isPostgresConfigured() ? "postgres" : "local-sqlite",
+    dispatched: results.length,
+    results,
+  });
 }

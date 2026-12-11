@@ -190,7 +190,7 @@ export interface PushSubscriptionRecord {
 
 export interface IntegrationStatus {
   database: {
-    mode: "supabase" | "local-sqlite";
+    mode: "supabase" | "postgres" | "local-sqlite";
     connected: boolean;
     label: string;
   };

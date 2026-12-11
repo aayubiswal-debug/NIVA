@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { handleRouteError, jsonError } from "@/lib/api-helpers";
 import { setLocalSessionCookie } from "@/lib/auth/session";
-import { LocalSqliteRepository } from "@/lib/db/sqlite";
+import { getPasswordAuthRepository } from "@/lib/db";
 import { createSupabaseServerClient, isSupabaseConfigured } from "@/lib/db/supabase-repo";
 import { signUpSchema } from "@/lib/validation";
 
@@ -33,7 +33,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    const repo = new LocalSqliteRepository();
+    const repo = getPasswordAuthRepository();
     const user = await repo.createUser(parsed.email, parsed.password, parsed.displayName);
     await setLocalSessionCookie(user.userId, user.email);
     const profile = await repo.getProfile(user.userId);

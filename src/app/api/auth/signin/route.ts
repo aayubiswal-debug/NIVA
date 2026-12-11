@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { handleRouteError, jsonError } from "@/lib/api-helpers";
 import { setLocalSessionCookie } from "@/lib/auth/session";
-import { LocalSqliteRepository } from "@/lib/db/sqlite";
+import { getPasswordAuthRepository } from "@/lib/db";
 import { createSupabaseServerClient, isSupabaseConfigured } from "@/lib/db/supabase-repo";
 import { signInSchema } from "@/lib/validation";
 
@@ -28,7 +28,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    const repo = new LocalSqliteRepository();
+    const repo = getPasswordAuthRepository();
     const user = await repo.verifyUserCredentials(parsed.email, parsed.password);
     if (!user) {
       return jsonError("Invalid email or password", 401);
